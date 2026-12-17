@@ -287,6 +287,10 @@
         region: loc.region,
         country: loc.country
       });
+      if (!gpsPublished && !statusEl.hidden && statusEl.className.indexOf('err') !== -1 &&
+          statusEl.textContent.indexOf('(по IP)') === -1) {
+        statusEl.textContent += ' Пока получатель видит приблизительное место (по IP).';
+      }
     } catch (e) {}
   }
 
