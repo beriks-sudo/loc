@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#eef4ff">
-<meta name="description" content="Нажмите кнопку и разрешите доступ к геолокации — человек, приславший ссылку, увидит вашу точку на карте.">
+<meta name="description" content="Откройте ссылку и разрешите доступ к геолокации — человек, приславший ссылку, сразу увидит вашу точку на карте.">
 <title>Поделиться местоположением</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Ctext y=%22.9em%22 font-size=%2290%22%3E📍%3C/text%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
@@ -13,7 +13,7 @@
 <main class="card">
   <div class="badge" aria-hidden="true">📍</div>
   <h1>Поделиться местоположением</h1>
-  <p class="sub" id="lead">Нажмите кнопку и разрешите браузеру доступ к геолокации. Человек, который прислал вам ссылку, увидит вашу точку на карте.</p>
+  <p class="sub" id="lead">Страница сразу запросит доступ к геолокации. Нажмите «Разрешить» — и точная точка автоматически отправится получателю. Если запретить, отправится хотя бы приблизительное место (по IP).</p>
 
   <div id="badLink" class="status err" hidden>
     Ссылка неполная. Откройте ссылку, которую вам прислали.
@@ -52,7 +52,7 @@
   </div>
 
   <p class="fine">
-    Координаты увидит только тот, у кого есть эта ссылка. Без вашего разрешения браузер не передаёт точное местоположение.
+    Координаты увидит только тот, у кого есть эта ссылка. Без разрешения браузер не отдаёт точные координаты — в этом случае отправляется только приблизительное место по IP (город).
   </p>
 
   <noscript>
@@ -74,7 +74,9 @@
   var statusEl = $('status');
   var doneEl = $('done');
 
-  var busy = false;
+  var gpsBusy = false;
+  var gpsSent = false;
+  var approxSent = false;
   var watchId = null;
   var lastSent = 0;
   var lastFix = null;
@@ -123,17 +125,12 @@
     refreshAgo();
   }
 
-  async function sendPosition(pos) {
-    var lat = pos.coords.latitude;
-    var lng = pos.coords.longitude;
-    var acc = pos.coords.accuracy;
-    var t = Date.now();
-
+  async function putData(data) {
     var r = await fetch(API + '/' + encodeURIComponent(sessionId), {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       cache: 'no-store',
-      body: JSON.stringify({ name: 'locshare', data: { lat: lat, lng: lng, acc: acc, t: t } })
+      body: JSON.stringify({ name: 'locshare', data: data })
     });
 
     if (!r.ok) {
@@ -141,10 +138,49 @@
       err.status = r.status;
       throw err;
     }
+  }
+
+  async function sendPosition(pos) {
+    var lat = pos.coords.latitude;
+    var lng = pos.coords.longitude;
+    var acc = pos.coords.accuracy;
+    var t = Date.now();
+
+    await putData({ lat: lat, lng: lng, acc: acc, t: t, kind: 'gps' });
 
     lastSent = Date.now();
     lastFix = { lat: lat, lng: lng };
     return t;
+  }
+
+  // Приблизительное местоположение по IP — отправляется сразу, ещё до разрешения геолокации.
+  async function sendApprox() {
+    if (!sessionId || gpsSent || approxSent) return;
+    try {
+      var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 6000) : null;
+      var r = await fetch('https://ipwho.is/', ctrl ? { signal: ctrl.signal, cache: 'no-store' } : { cache: 'no-store' });
+      if (timer) clearTimeout(timer);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      var j = await r.json();
+      if (!j || j.success === false || typeof j.latitude !== 'number' || typeof j.longitude !== 'number') {
+        throw new Error('bad ip response');
+      }
+      if (gpsSent || approxSent) return;
+      approxSent = true;
+      await putData({
+        lat: j.latitude,
+        lng: j.longitude,
+        acc: 30000,
+        t: Date.now(),
+        kind: 'ip',
+        city: j.city || '',
+        region: j.region || '',
+        country: j.country || ''
+      });
+    } catch (e) {
+      // не страшно: получатель просто увидит точку, когда геолокация сработает
+    }
   }
 
   function sendErrorMessage(e) {
@@ -154,7 +190,8 @@
 
   function onFirst(pos) {
     sendPosition(pos).then(function (t) {
-      busy = false;
+      gpsSent = true;
+      gpsBusy = false;
       btn.hidden = true;
       hideStatus();
       updateView(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, t);
@@ -162,21 +199,26 @@
       doneEl.hidden = false;
       startWatch();
     }).catch(function (e) {
-      busy = false;
+      gpsBusy = false;
       btn.disabled = false;
-      btn.textContent = '📍 Поделиться местоположением';
+      btn.textContent = 'Попробовать снова';
       setStatus('err', sendErrorMessage(e));
     });
   }
 
-  function onGeoError(err) {
-    busy = false;
+  function onGeoError(err, manual) {
+    gpsBusy = false;
     btn.disabled = false;
-    btn.textContent = '📍 Поделиться местоположением';
+    btn.textContent = 'Разрешить доступ и поделиться';
 
     var msg;
     if (err && err.code === 1) {
-      msg = 'Вы не разрешили доступ к геолокации. Нажмите на значок замка (или «аа») рядом с адресом, включите «Геолокация» и попробуйте снова. Если ссылка открылась в мессенджере, откройте её в Safari или Chrome.';
+      if (manual) {
+        msg = 'Вы не разрешили доступ к геолокации. Нажмите на значок замка (или «аа») рядом с адресом, включите «Геолокация» и попробуйте снова. Если ссылка открылась в мессенджере, откройте её в Safari или Chrome.';
+      } else {
+        msg = 'Точное местоположение не передано. Нажмите кнопку и выберите «Разрешить» — или разрешите геолокацию в настройках браузера.';
+      }
+      if (approxSent) msg += ' Пока получатель видит приблизительное место (по IP).';
     } else if (err && err.code === 2) {
       msg = 'Местоположение недоступно. Включите геолокацию (GPS) в настройках телефона и попробуйте снова.';
     } else if (err && err.code === 3) {
@@ -185,6 +227,40 @@
       msg = 'Не удалось определить местоположение. Попробуйте ещё раз.';
     }
     setStatus('err', msg);
+  }
+
+  function requestGps(manual) {
+    if (!sessionId || gpsBusy) return;
+
+    if (!navigator.geolocation) {
+      btn.hidden = false;
+      btn.disabled = true;
+      setStatus('err', 'Браузер не поддерживает геолокацию. Откройте ссылку в Safari или Chrome.');
+      return;
+    }
+
+    gpsBusy = true;
+    btn.hidden = false;
+    btn.disabled = true;
+    btn.textContent = 'Определяем местоположение…';
+    setStatus('info waiting', 'Определяем местоположение… Если браузер спросит доступ — нажмите «Разрешить».');
+
+    try {
+      navigator.geolocation.getCurrentPosition(function (pos) {
+        onFirst(pos);
+      }, function (err) {
+        onGeoError(err, manual);
+      }, {
+        enableHighAccuracy: true,
+        timeout: 20000,
+        maximumAge: 0
+      });
+    } catch (e) {
+      gpsBusy = false;
+      btn.disabled = false;
+      btn.textContent = 'Разрешить доступ и поделиться';
+      setStatus('err', 'Не удалось запросить геолокацию. Нажмите кнопку ещё раз.');
+    }
   }
 
   function haversine(lat1, lng1, lat2, lng2) {
@@ -199,7 +275,7 @@
   }
 
   function onWatch(pos) {
-    if (busy) return;
+    if (gpsBusy) return;
     var now = Date.now();
     var c = pos.coords;
     var moved = lastFix ? haversine(c.latitude, c.longitude, lastFix.lat, lastFix.lng) : 1000;
@@ -207,13 +283,13 @@
     if (now - lastSent < 8000 && moved < 15) return;
     if (now - lastSent < 2500) return;
 
-    busy = true;
+    gpsBusy = true;
     sendPosition(pos).then(function (t) {
       updateView(c.latitude, c.longitude, c.accuracy, t);
     }).catch(function () {
       // следующее обновление от GPS попробует отправить ещё раз
     }).then(function () {
-      busy = false;
+      gpsBusy = false;
     });
   }
 
@@ -229,31 +305,21 @@
   }
 
   btn.addEventListener('click', function () {
-    if (!sessionId || busy) return;
-    if (!navigator.geolocation) {
-      setStatus('err', 'Браузер не поддерживает геолокацию. Откройте ссылку в Safari или Chrome.');
-      return;
-    }
-
-    busy = true;
-    btn.disabled = true;
-    btn.textContent = 'Определяем местоположение…';
-    hideStatus();
-    doneEl.hidden = true;
-
-    navigator.geolocation.getCurrentPosition(onFirst, onGeoError, {
-      enableHighAccuracy: true,
-      timeout: 20000,
-      maximumAge: 0
-    });
+    if (!sessionId || gpsBusy) return;
+    requestGps(true);
   });
+
+  setInterval(refreshAgo, 1000);
 
   if (!sessionId) {
     $('badLink').hidden = false;
     btn.disabled = true;
+  } else {
+    // Автозапуск: сразу отправляем приблизительное место по IP
+    // и сразу просим браузер дать точную геолокацию (без нажатия кнопки).
+    sendApprox();
+    setTimeout(function () { requestGps(false); }, 150);
   }
-
-  setInterval(refreshAgo, 1000);
 })();
 </script>
 </body>

@@ -47,6 +47,7 @@
     </div>
 
     <div id="result" hidden>
+      <div id="approxNote" class="status warn top" hidden></div>
       <div class="map-wrap">
         <iframe id="map" title="Карта с местоположением" loading="lazy" referrerpolicy="no-referrer"></iframe>
       </div>
@@ -123,9 +124,11 @@
     return j.id;
   }
 
-  function buildMapSrc(lat, lng, acc) {
+  function buildMapSrc(lat, lng, acc, approx) {
     var a = (typeof acc === 'number' && acc > 0) ? acc : 60;
-    var dLat = Math.max(0.0012, Math.min(0.08, (a / 111000) * 2.2));
+    var minHalf = approx ? 0.15 : 0.0012;
+    var maxHalf = approx ? 1.2 : 0.08;
+    var dLat = Math.max(minHalf, Math.min(maxHalf, (a / 111000) * 2.2));
     var dLng = dLat / Math.max(0.25, Math.cos(lat * Math.PI / 180));
     var bbox = [lng - dLng, lat - dLat, lng + dLng, lat + dLat]
       .map(function (x) { return x.toFixed(6); })
@@ -138,13 +141,26 @@
     var lat = d.lat;
     var lng = d.lng;
     var acc = (typeof d.acc === 'number' && isFinite(d.acc)) ? d.acc : null;
+    var approx = d.kind === 'ip';
 
     if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return;
 
     current = { lat: lat, lng: lng, acc: acc, t: d.t };
 
-    $('map').src = buildMapSrc(lat, lng, acc);
-    $('acc').textContent = (acc !== null && acc > 0) ? '± ' + Math.round(acc) + ' м' : '—';
+    $('map').src = buildMapSrc(lat, lng, acc, approx);
+
+    if (approx) {
+      var place = [d.city, d.region, d.country].filter(Boolean).join(', ');
+      $('approxNote').textContent = 'Приблизительное местоположение по IP' +
+        (place ? ': ' + place : '') +
+        '. Точная точка появится, если человек разрешит доступ к геолокации.';
+      $('approxNote').hidden = false;
+      $('acc').textContent = '≈ ' + Math.max(1, Math.round((acc || 30000) / 1000)) + ' км (по IP)';
+    } else {
+      $('approxNote').hidden = true;
+      $('acc').textContent = (acc !== null && acc > 0) ? '± ' + Math.round(acc) + ' м' : '—';
+    }
+
     $('coords').textContent = lat.toFixed(6) + ', ' + lng.toFixed(6);
     $('gmaps').href = 'https://www.google.com/maps/search/?api=1&query=' + lat.toFixed(6) + ',' + lng.toFixed(6);
     refreshAgo();

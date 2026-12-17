@@ -92,6 +92,7 @@ h1 {
 .status.warn { background: var(--warn-bg); color: var(--warn); }
 
 .status[hidden] { display: none; }
+.status.top { margin-top: 0; margin-bottom: 12px; }
 
 .waiting::before {
   content: "";
