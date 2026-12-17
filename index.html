@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#eef4ff">
+<meta name="description" content="Отправьте ссылку — и увидите точное местоположение человека на карте, когда он разрешит доступ. Без приложений и регистрации.">
+<title>Узнать, где человек — ссылка для геолокации</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="card">
+  <div class="badge" aria-hidden="true">📍</div>
+  <h1>Узнать, где человек</h1>
+  <p class="sub" id="lead">Создаём вашу личную ссылку…</p>
+
+  <div id="createError" class="status err" hidden>
+    Не удалось создать ссылку. Проверьте интернет и обновите страницу.
+  </div>
+
+  <section id="host" hidden>
+    <div class="linkbox" id="linkText" aria-label="Ссылка для отправки"></div>
+    <div class="btn-row">
+      <button class="btn btn-primary" id="copyBtn" type="button">Скопировать ссылку</button>
+      <button class="btn btn-secondary" id="shareBtn" type="button" hidden>Отправить в мессенджер…</button>
+    </div>
+
+    <div class="qr" id="qrWrap">
+      <img id="qrImg" alt="QR-код со ссылкой" width="168" height="168" loading="lazy">
+      <div class="qr-cap">или покажите QR-код</div>
+    </div>
+
+    <div id="wait" class="status info waiting">
+      Ожидаем местоположение. Отправьте ссылку человеку — когда он откроет её и разрешит доступ, точка появится здесь.
+    </div>
+    <div id="netWarn" class="status warn" hidden>Плохая связь: не получается обновить данные. Пробуем ещё раз…</div>
+    <div id="notFound" class="status err" hidden>
+      Сессия не найдена. <button type="button" class="inline-btn" id="newBtn">Создать новую ссылку</button>
+    </div>
+
+    <div id="placeholder" class="map-wrap">
+      <div class="map-placeholder">
+        <span aria-hidden="true">🗺️</span>
+        <span>Здесь появится карта,<br>когда человек поделится местоположением</span>
+      </div>
+    </div>
+
+    <div id="result" hidden>
+      <div class="map-wrap">
+        <iframe id="map" title="Карта с местоположением" loading="lazy" referrerpolicy="no-referrer"></iframe>
+      </div>
+      <div class="meta">
+        <div class="chip">
+          <div class="k">Обновлено</div>
+          <div class="v" id="fresh">—</div>
+        </div>
+        <div class="chip">
+          <div class="k">Точность</div>
+          <div class="v" id="acc">—</div>
+        </div>
+        <div class="chip wide">
+          <div class="k">Координаты</div>
+          <div class="v" id="coords">—</div>
+        </div>
+      </div>
+      <a class="map-link" id="gmaps" target="_blank" rel="noopener">Открыть в Google Картах →</a>
+    </div>
+
+    <p class="fine">
+      Ссылка анонимна: имя и номер не нужны. Человек увидит запрос «Разрешить доступ к геолокации?» — без его согласия точные координаты недоступны.
+    </p>
+  </section>
+
+  <noscript>
+    <div class="status err">Для работы ссылки нужен JavaScript.</div>
+  </noscript>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var API = 'https://api.restful-api.dev/objects';
+  var $ = function (id) { return document.getElementById(id); };
+
+  var sessionId = null;
+  var shareLink = '';
+  var pollTimer = null;
+  var pollFails = 0;
+  var lastT = 0;
+  var current = null;
+  var sessionMissing = false;
+
+  function getIdFromHash() {
+    var m = (location.hash || '').match(/[#&]s=([A-Za-z0-9_-]+)/);
+    return m ? m[1] : null;
+  }
+
+  function formatAgo(t) {
+    var sec = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (sec < 5) return 'Только что';
+    if (sec < 60) return sec + ' сек назад';
+    if (sec < 3600) return Math.floor(sec / 60) + ' мин назад';
+    return Math.floor(sec / 3600) + ' ч назад';
+  }
+
+  function refreshAgo() {
+    if (!current) return;
+    $('fresh').textContent = formatAgo(current.t);
+  }
+
+  async function createSession() {
+    var r = await fetch(API, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({ name: 'locshare', data: { created: Date.now() } })
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    var j = await r.json();
+    if (!j || !j.id) throw new Error('bad response');
+    return j.id;
+  }
+
+  function buildMapSrc(lat, lng, acc) {
+    var a = (typeof acc === 'number' && acc > 0) ? acc : 60;
+    var dLat = Math.max(0.0012, Math.min(0.08, (a / 111000) * 2.2));
+    var dLng = dLat / Math.max(0.25, Math.cos(lat * Math.PI / 180));
+    var bbox = [lng - dLng, lat - dLat, lng + dLng, lat + dLat]
+      .map(function (x) { return x.toFixed(6); })
+      .join(',');
+    return 'https://www.openstreetmap.org/export/embed.html?bbox=' + bbox +
+      '&layer=mapnik&marker=' + lat.toFixed(6) + ',' + lng.toFixed(6);
+  }
+
+  function renderLocation(d) {
+    var lat = d.lat;
+    var lng = d.lng;
+    var acc = (typeof d.acc === 'number' && isFinite(d.acc)) ? d.acc : null;
+
+    if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return;
+
+    current = { lat: lat, lng: lng, acc: acc, t: d.t };
+
+    $('map').src = buildMapSrc(lat, lng, acc);
+    $('acc').textContent = (acc !== null && acc > 0) ? '± ' + Math.round(acc) + ' м' : '—';
+    $('coords').textContent = lat.toFixed(6) + ', ' + lng.toFixed(6);
+    $('gmaps').href = 'https://www.google.com/maps/search/?api=1&query=' + lat.toFixed(6) + ',' + lng.toFixed(6);
+    refreshAgo();
+
+    $('wait').hidden = true;
+    $('placeholder').hidden = true;
+    $('result').hidden = false;
+  }
+
+  function handleObject(j) {
+    var d = j && j.data;
+    if (!d || typeof d.lat !== 'number' || typeof d.lng !== 'number' || typeof d.t !== 'number') return;
+    if (!isFinite(d.lat) || !isFinite(d.lng) || !isFinite(d.t)) return;
+    if (d.t <= lastT) return;
+    lastT = d.t;
+    renderLocation(d);
+  }
+
+  function schedule(ms) {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, ms);
+  }
+
+  async function poll() {
+    if (document.hidden) {
+      schedule(1200);
+      return;
+    }
+
+    var ok = false;
+    try {
+      var r = await fetch(API + '/' + encodeURIComponent(sessionId) + '?t=' + Date.now(), { cache: 'no-store' });
+      if (r.status === 404) {
+        sessionMissing = true;
+        $('notFound').hidden = false;
+        $('wait').hidden = true;
+        $('netWarn').hidden = true;
+        schedule(12000);
+        return;
+      }
+      if (r.ok) {
+        var j = await r.json();
+        ok = true;
+        if (sessionMissing) {
+          sessionMissing = false;
+          $('notFound').hidden = true;
+        }
+        handleObject(j);
+      }
+    } catch (e) {}
+
+    if (ok) {
+      pollFails = 0;
+      $('netWarn').hidden = true;
+    } else {
+      pollFails++;
+      if (pollFails >= 2) $('netWarn').hidden = false;
+    }
+    schedule(3000);
+  }
+
+  function selectLinkText() {
+    try {
+      var range = document.createRange();
+      range.selectNodeContents($('linkText'));
+      var sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch (e) {}
+  }
+
+  function flashCopied() {
+    var b = $('copyBtn');
+    b.textContent = 'Скопировано ✓';
+    clearTimeout(b._t);
+    b._t = setTimeout(function () { b.textContent = 'Скопировать ссылку'; }, 1700);
+  }
+
+  function copyLink() {
+    function fallback() {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = shareLink;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '0';
+        ta.style.left = '0';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, shareLink.length);
+        var ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) flashCopied(); else selectLinkText();
+      } catch (e) {
+        selectLinkText();
+      }
+    }
+
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(shareLink).then(flashCopied, fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  async function init() {
+    sessionId = getIdFromHash();
+
+    if (!sessionId) {
+      try {
+        sessionId = await createSession();
+        history.replaceState(null, '', location.pathname + location.search + '#s=' + sessionId);
+      } catch (e) {
+        $('lead').textContent = 'Не получилось подготовить ссылку.';
+        $('createError').hidden = false;
+        return;
+      }
+    }
+
+    shareLink = new URL('send.html#s=' + sessionId, location.href).href;
+
+    $('linkText').textContent = shareLink;
+    $('qrImg').src = 'https://api.qrserver.com/v1/create-qr-code/?size=200x200&margin=8&data=' + encodeURIComponent(shareLink);
+    $('copyBtn').addEventListener('click', copyLink);
+
+    if (navigator.share) {
+      var sb = $('shareBtn');
+      sb.hidden = false;
+      sb.addEventListener('click', function () {
+        navigator.share({
+          title: 'Поделиться местоположением',
+          text: 'Открой ссылку и нажми «Поделиться местоположением» — я увижу, где ты.',
+          url: shareLink
+        }).catch(function () {});
+      });
+    }
+
+    $('newBtn').addEventListener('click', function () {
+      location.href = location.pathname;
+    });
+
+    $('lead').textContent = 'Отправьте ссылку человеку — и увидите его точное местоположение на карте, когда он разрешит доступ.';
+    $('host').hidden = false;
+
+    setInterval(refreshAgo, 1000);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) { clearTimeout(pollTimer); poll(); }
+    });
+
+    poll();
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

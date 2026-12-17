@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#eef4ff">
+<meta name="description" content="Нажмите кнопку и разрешите доступ к геолокации — человек, приславший ссылку, увидит вашу точку на карте.">
+<title>Поделиться местоположением</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="card">
+  <div class="badge" aria-hidden="true">📍</div>
+  <h1>Поделиться местоположением</h1>
+  <p class="sub" id="lead">Нажмите кнопку и разрешите браузеру доступ к геолокации. Человек, который прислал вам ссылку, увидит вашу точку на карте.</p>
+
+  <div id="badLink" class="status err" hidden>
+    Ссылка неполная. Откройте ссылку, которую вам прислали.
+  </div>
+
+  <button class="btn btn-primary" id="shareBtn" type="button">📍 Поделиться местоположением</button>
+
+  <div id="status" class="status info" hidden></div>
+
+  <div id="done" hidden>
+    <div class="status ok">✓ Местоположение отправлено</div>
+    <p class="fine left">
+      Пока страница открыта, координаты обновляются автоматически. Можно закрыть страницу — последняя точка уже видна.
+    </p>
+
+    <div class="map-wrap">
+      <iframe id="map" title="Ваше местоположение на карте" loading="lazy" referrerpolicy="no-referrer"></iframe>
+    </div>
+
+    <div class="meta">
+      <div class="chip">
+        <div class="k">Точность</div>
+        <div class="v" id="acc">—</div>
+      </div>
+      <div class="chip">
+        <div class="k">Обновлено</div>
+        <div class="v" id="fresh">—</div>
+      </div>
+      <div class="chip wide">
+        <div class="k">Координаты</div>
+        <div class="v" id="coords">—</div>
+      </div>
+    </div>
+
+    <a class="map-link" id="gmaps" target="_blank" rel="noopener">Проверить на Google Картах →</a>
+  </div>
+
+  <p class="fine">
+    Координаты увидит только тот, у кого есть эта ссылка. Без вашего разрешения браузер не передаёт точное местоположение.
+  </p>
+
+  <noscript>
+    <div class="status err">Для работы ссылки нужен JavaScript.</div>
+  </noscript>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var API = 'https://api.restful-api.dev/objects';
+  var $ = function (id) { return document.getElementById(id); };
+
+  var m = (location.hash || '').match(/[#&]s=([A-Za-z0-9_-]+)/);
+  var sessionId = m ? m[1] : null;
+
+  var btn = $('shareBtn');
+  var statusEl = $('status');
+  var doneEl = $('done');
+
+  var busy = false;
+  var watchId = null;
+  var lastSent = 0;
+  var lastFix = null;
+  var current = null;
+
+  function setStatus(kind, text) {
+    statusEl.className = 'status ' + kind;
+    statusEl.textContent = text;
+    statusEl.hidden = false;
+  }
+
+  function hideStatus() {
+    statusEl.hidden = true;
+  }
+
+  function formatAgo(t) {
+    var sec = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (sec < 5) return 'Только что';
+    if (sec < 60) return sec + ' сек назад';
+    if (sec < 3600) return Math.floor(sec / 60) + ' мин назад';
+    return Math.floor(sec / 3600) + ' ч назад';
+  }
+
+  function refreshAgo() {
+    if (!current) return;
+    $('fresh').textContent = formatAgo(current.t);
+  }
+
+  function buildMapSrc(lat, lng, acc) {
+    var a = (typeof acc === 'number' && acc > 0) ? acc : 60;
+    var dLat = Math.max(0.0012, Math.min(0.08, (a / 111000) * 2.2));
+    var dLng = dLat / Math.max(0.25, Math.cos(lat * Math.PI / 180));
+    var bbox = [lng - dLng, lat - dLat, lng + dLng, lat + dLat]
+      .map(function (x) { return x.toFixed(6); })
+      .join(',');
+    return 'https://www.openstreetmap.org/export/embed.html?bbox=' + bbox +
+      '&layer=mapnik&marker=' + lat.toFixed(6) + ',' + lng.toFixed(6);
+  }
+
+  function updateView(lat, lng, acc, t) {
+    current = { lat: lat, lng: lng, acc: acc, t: t };
+    $('map').src = buildMapSrc(lat, lng, acc);
+    $('acc').textContent = (typeof acc === 'number' && acc > 0) ? '± ' + Math.round(acc) + ' м' : '—';
+    $('coords').textContent = lat.toFixed(6) + ', ' + lng.toFixed(6);
+    $('gmaps').href = 'https://www.google.com/maps/search/?api=1&query=' + lat.toFixed(6) + ',' + lng.toFixed(6);
+    refreshAgo();
+  }
+
+  async function sendPosition(pos) {
+    var lat = pos.coords.latitude;
+    var lng = pos.coords.longitude;
+    var acc = pos.coords.accuracy;
+    var t = Date.now();
+
+    var r = await fetch(API + '/' + encodeURIComponent(sessionId), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({ name: 'locshare', data: { lat: lat, lng: lng, acc: acc, t: t } })
+    });
+
+    if (!r.ok) {
+      var err = new Error('HTTP ' + r.status);
+      err.status = r.status;
+      throw err;
+    }
+
+    lastSent = Date.now();
+    lastFix = { lat: lat, lng: lng };
+    return t;
+  }
+
+  function sendErrorMessage(e) {
+    if (e && e.status === 404) return 'Ссылка устарела. Попросите прислать новую.';
+    return 'Не удалось отправить местоположение. Проверьте интернет и попробуйте ещё раз.';
+  }
+
+  function onFirst(pos) {
+    sendPosition(pos).then(function (t) {
+      busy = false;
+      btn.hidden = true;
+      hideStatus();
+      updateView(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, t);
+      $('lead').textContent = 'Готово — ваша точка уже на карте у получателя.';
+      doneEl.hidden = false;
+      startWatch();
+    }).catch(function (e) {
+      busy = false;
+      btn.disabled = false;
+      btn.textContent = '📍 Поделиться местоположением';
+      setStatus('err', sendErrorMessage(e));
+    });
+  }
+
+  function onGeoError(err) {
+    busy = false;
+    btn.disabled = false;
+    btn.textContent = '📍 Поделиться местоположением';
+
+    var msg;
+    if (err && err.code === 1) {
+      msg = 'Вы не разрешили доступ к геолокации. Нажмите на значок замка (или «аа») рядом с адресом, включите «Геолокация» и попробуйте снова. Если ссылка открылась в мессенджере, откройте её в Safari или Chrome.';
+    } else if (err && err.code === 2) {
+      msg = 'Местоположение недоступно. Включите геолокацию (GPS) в настройках телефона и попробуйте снова.';
+    } else if (err && err.code === 3) {
+      msg = 'Не удалось определить местоположение за 20 секунд. Попробуйте ещё раз — лучше на открытом воздухе или у окна.';
+    } else {
+      msg = 'Не удалось определить местоположение. Попробуйте ещё раз.';
+    }
+    setStatus('err', msg);
+  }
+
+  function haversine(lat1, lng1, lat2, lng2) {
+    var R = 6371000;
+    var toRad = Math.PI / 180;
+    var dLat = (lat2 - lat1) * toRad;
+    var dLng = (lng2 - lng1) * toRad;
+    var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) *
+      Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+  }
+
+  function onWatch(pos) {
+    if (busy) return;
+    var now = Date.now();
+    var c = pos.coords;
+    var moved = lastFix ? haversine(c.latitude, c.longitude, lastFix.lat, lastFix.lng) : 1000;
+
+    if (now - lastSent < 8000 && moved < 15) return;
+    if (now - lastSent < 2500) return;
+
+    busy = true;
+    sendPosition(pos).then(function (t) {
+      updateView(c.latitude, c.longitude, c.accuracy, t);
+    }).catch(function () {
+      // следующее обновление от GPS попробует отправить ещё раз
+    }).then(function () {
+      busy = false;
+    });
+  }
+
+  function startWatch() {
+    if (watchId !== null || !navigator.geolocation) return;
+    try {
+      watchId = navigator.geolocation.watchPosition(onWatch, function () {}, {
+        enableHighAccuracy: true,
+        maximumAge: 4000,
+        timeout: 25000
+      });
+    } catch (e) {}
+  }
+
+  btn.addEventListener('click', function () {
+    if (!sessionId || busy) return;
+    if (!navigator.geolocation) {
+      setStatus('err', 'Браузер не поддерживает геолокацию. Откройте ссылку в Safari или Chrome.');
+      return;
+    }
+
+    busy = true;
+    btn.disabled = true;
+    btn.textContent = 'Определяем местоположение…';
+    hideStatus();
+    doneEl.hidden = true;
+
+    navigator.geolocation.getCurrentPosition(onFirst, onGeoError, {
+      enableHighAccuracy: true,
+      timeout: 20000,
+      maximumAge: 0
+    });
+  });
+
+  if (!sessionId) {
+    $('badLink').hidden = false;
+    btn.disabled = true;
+  }
+
+  setInterval(refreshAgo, 1000);
+})();
+</script>
+</body>
+</html>
