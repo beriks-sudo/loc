@@ -142,9 +142,9 @@
 
     if (approx) {
       var place = [d.city, d.region, d.country].filter(Boolean).join(', ');
-      $('approxNote').textContent = 'Приблизительное местоположение по IP' +
+      $('approxNote').textContent = '⚠️ Это НЕ точное место — показано приблизительно по IP' +
         (place ? ': ' + place : '') +
-        '. Точная точка появится, если человек разрешит доступ к геолокации.';
+        '. Погрешность — десятки километров (VPN, прокси или мобильный оператор могут показать чужой город). Чтобы получить точную точку, попросите человека открыть ссылку в Safari/Chrome и разрешить геолокацию.';
       $('approxNote').hidden = false;
       $('acc').textContent = '≈ ' + Math.max(1, Math.round((acc || 30000) / 1000)) + ' км (по IP)';
     } else {
