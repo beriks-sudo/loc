@@ -77,6 +77,7 @@
   var gpsBusy = false;
   var gpsSent = false;
   var approxSent = false;
+  var lastGpsPayload = null;
   var watchId = null;
   var lastSent = 0;
   var lastFix = null;
@@ -145,8 +146,10 @@
     var lng = pos.coords.longitude;
     var acc = pos.coords.accuracy;
     var t = Date.now();
+    var payload = { lat: lat, lng: lng, acc: acc, t: t, kind: 'gps' };
 
-    await putData({ lat: lat, lng: lng, acc: acc, t: t, kind: 'gps' });
+    await putData(payload);
+    lastGpsPayload = payload;
 
     lastSent = Date.now();
     lastFix = { lat: lat, lng: lng };
@@ -158,7 +161,7 @@
     if (!sessionId || gpsSent || approxSent) return;
     try {
       var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-      var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 6000) : null;
+      var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 3000) : null;
       var r = await fetch('https://ipwho.is/', ctrl ? { signal: ctrl.signal, cache: 'no-store' } : { cache: 'no-store' });
       if (timer) clearTimeout(timer);
       if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -178,6 +181,13 @@
         region: j.region || '',
         country: j.country || ''
       });
+      // Если за время отправки IP-данных уже успела прийти точная геолокация,
+      // отправляем её ещё раз, чтобы приблизительная точка не перекрыла точную.
+      if (gpsSent && lastGpsPayload) {
+        try {
+          await putData(Object.assign({}, lastGpsPayload, { t: Date.now() }));
+        } catch (e) {}
+      }
     } catch (e) {
       // не страшно: получатель просто увидит точку, когда геолокация сработает
     }
@@ -315,10 +325,15 @@
     $('badLink').hidden = false;
     btn.disabled = true;
   } else {
-    // Автозапуск: сразу отправляем приблизительное место по IP
-    // и сразу просим браузер дать точную геолокацию (без нажатия кнопки).
-    sendApprox();
-    setTimeout(function () { requestGps(false); }, 150);
+    // Автозапуск: сначала быстро отправляем приблизительное место по IP,
+    // затем сразу просим браузер дать точную геолокацию (без нажатия кнопки).
+    btn.disabled = true;
+    btn.textContent = 'Определяем местоположение…';
+    setStatus('info waiting', 'Определяем местоположение… Если браузер спросит доступ — нажмите «Разрешить».');
+
+    var ipDone = sendApprox();
+    var waitIp = new Promise(function (resolve) { setTimeout(resolve, 3500); });
+    Promise.race([ipDone, waitIp]).then(function () { requestGps(false); });
   }
 })();
 </script>
