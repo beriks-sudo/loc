@@ -65,7 +65,7 @@
 (function () {
   'use strict';
 
-  var MQTT_URL = 'wss://broker.emqx.io:8084/mqtt';
+  var MQTT_URL = 'wss://broker.hivemq.com:8884/mqtt';
   var TOPIC_PREFIX = 'locshare/v1/';
   var $ = function (id) { return document.getElementById(id); };
 
@@ -149,7 +149,7 @@
     var data = pending;
     pending = null;
     try {
-      mqttClient.publish(topic, JSON.stringify(data), { qos: 0, retain: true });
+      mqttClient.publish(topic, JSON.stringify(data), { qos: 1, retain: true });
     } catch (e) {
       pending = data;
     }

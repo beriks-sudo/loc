@@ -77,7 +77,7 @@
 (function () {
   'use strict';
 
-  var MQTT_URL = 'wss://broker.emqx.io:8084/mqtt';
+  var MQTT_URL = 'wss://broker.hivemq.com:8884/mqtt';
   var TOPIC_PREFIX = 'locshare/v1/';
   var $ = function (id) { return document.getElementById(id); };
 
@@ -193,7 +193,7 @@
     }
 
     client.on('connect', function () {
-      client.subscribe(topic, { qos: 0 }, function () {});
+      client.subscribe(topic, { qos: 1 }, function () {});
       $('netWarn').hidden = true;
       if (!current) {
         $('wait').textContent = 'Ожидаем местоположение. Отправьте ссылку человеку — когда он откроет её и разрешит доступ, точка появится здесь.';
