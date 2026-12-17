@@ -20,6 +20,7 @@
   </div>
 
   <button class="btn btn-primary" id="shareBtn" type="button">📍 Поделиться местоположением</button>
+  <button class="btn btn-secondary" id="openExt" type="button" hidden style="margin-top:8px">🌐 Открыть в браузере (точнее)</button>
 
   <div id="status" class="status info" hidden></div>
 
@@ -69,13 +70,20 @@
   var TOPIC_PREFIX = 'locshare/v1/';
   var $ = function (id) { return document.getElementById(id); };
 
-  var m = (location.hash || '').match(/[#&]s=([A-Za-z0-9_-]+)/);
+  var m = (location.hash || '').match(/[#&]s=([A-Za-z0-9_-]+)/) ||
+          (location.search || '').match(/[?&]s=([A-Za-z0-9_-]+)/);
   var sessionId = m ? m[1] : null;
   var topic = sessionId ? (TOPIC_PREFIX + sessionId + '/loc') : '';
 
   var btn = $('shareBtn');
+  var openExtBtn = $('openExt');
   var statusEl = $('status');
   var doneEl = $('done');
+
+  var ua = navigator.userAgent || '';
+  var isIOS = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  var isAndroid = /Android/i.test(ua);
+  var isInApp = /Telegram|Instagram|FBAN|FBAV|FB_IAB|Messenger|VKClient|VKApp|OKApp|WhatsApp|Snapchat|TikTok|musical_ly|Bytedance|Line\/|Twitter|LinkedInApp|GSA\/|; wv\)/i.test(ua);
 
   var gpsBusy = false;
   var gpsPublished = false;
@@ -84,6 +92,10 @@
   var lastSent = 0;
   var lastFix = null;
   var current = null;
+  var lastGeoErr = 0;
+  var retryTimer = null;
+  var retryCount = 0;
+  var gestureRetryArmed = false;
 
   var mqttClient = null;
   var connected = false;
@@ -278,43 +290,107 @@
     } catch (e) {}
   }
 
+  function cleanShareUrl() {
+    return location.origin + location.pathname + '?s=' + encodeURIComponent(sessionId);
+  }
+
+  function openInBrowser() {
+    if (!sessionId) return;
+    var u = cleanShareUrl();
+    try {
+      if (isAndroid) {
+        var stripped = u.replace(/^https?:\/\//, '');
+        location.href = 'intent://' + stripped +
+          '#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=' +
+          encodeURIComponent(u) + ';end';
+      } else if (isIOS) {
+        location.href = 'x-safari-' + u;
+      } else {
+        window.open(u, '_blank');
+      }
+    } catch (e) {
+      location.href = u;
+    }
+  }
+
   function onFirst(pos) {
     var t = sendPosition(pos);
     gpsPublished = true;
     gpsBusy = false;
+    lastGeoErr = 0;
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
     btn.hidden = true;
+    openExtBtn.hidden = true;
     hideStatus();
     updateView(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, t);
-    $('lead').textContent = 'Готово — ваша точка уже на карте у получателя.';
+    $('lead').textContent = 'Готово — ваша точная точка уже на карте у получателя.';
     doneEl.hidden = false;
     startWatch();
   }
 
+  function armGestureRetry() {
+    if (gestureRetryArmed) return;
+    gestureRetryArmed = true;
+    var handler = function () {
+      document.removeEventListener('click', handler, true);
+      document.removeEventListener('touchend', handler, true);
+      gestureRetryArmed = false;
+      if (gpsPublished || gpsBusy) return;
+      requestGps(true);
+    };
+    document.addEventListener('click', handler, true);
+    document.addEventListener('touchend', handler, true);
+  }
+
+  function scheduleRetry() {
+    if (retryTimer || gpsPublished) return;
+    if (retryCount >= 5) return;
+    retryCount++;
+    retryTimer = setTimeout(function () {
+      retryTimer = null;
+      if (!gpsPublished && !gpsBusy) requestGps(false);
+    }, 3000);
+  }
+
   function onGeoError(err, manual) {
     gpsBusy = false;
+    lastGeoErr = err && err.code ? err.code : -1;
     btn.disabled = false;
-    btn.textContent = 'Разрешить доступ и поделиться';
+    btn.textContent = '📍 Разрешить доступ и поделиться';
 
     var msg;
     if (err && err.code === 1) {
       if (manual) {
-        msg = 'Вы не разрешили доступ к геолокации. Нажмите на значок замка (или «аа») рядом с адресом, включите «Геолокация» и попробуйте снова. Если ссылка открылась в мессенджере, откройте её в Safari или Chrome.';
+        msg = 'Вы не разрешили доступ к геолокации. Нажмите кнопку ещё раз и выберите «Разрешить». Если ссылка открыта в мессенджере — нажмите «⋯» и «Открыть в браузере» (или кнопку выше).';
+      } else if (isInApp) {
+        msg = 'В браузере мессенджера геолокация не сработала — открываем ссылку в обычном браузере… Если не откроется, нажмите кнопку «Открыть в браузере».';
       } else {
         msg = 'Точное местоположение не передано. Нажмите кнопку и выберите «Разрешить» — или разрешите геолокацию в настройках браузера.';
       }
       if (approxPublished) msg += ' Пока получатель видит приблизительное место (по IP).';
+      armGestureRetry();
+      if (isInApp && !manual) {
+        openExtBtn.hidden = false;
+        setTimeout(function () {
+          if (!gpsPublished && !gpsBusy) openInBrowser();
+        }, 900);
+      }
     } else if (err && err.code === 2) {
-      msg = 'Местоположение недоступно. Включите геолокацию (GPS) в настройках телефона и попробуйте снова.';
+      msg = 'Местоположение недоступно. Включите геолокацию (GPS) в настройках телефона — пробуем ещё раз…';
+      if (approxPublished) msg += ' Пока получатель видит приблизительное место (по IP).';
+      scheduleRetry();
     } else if (err && err.code === 3) {
-      msg = 'Не удалось определить местоположение за 20 секунд. Попробуйте ещё раз — лучше на открытом воздухе или у окна.';
+      msg = 'Не удалось определить местоположение за 15 секунд. Пробуем ещё раз — лучше на открытом воздухе или у окна.';
+      scheduleRetry();
     } else {
-      msg = 'Не удалось определить местоположение. Попробуйте ещё раз.';
+      msg = 'Не удалось определить местоположение. Пробуем ещё раз…';
+      scheduleRetry();
     }
     setStatus('err', msg);
   }
 
   function requestGps(manual) {
-    if (!sessionId || gpsBusy) return;
+    if (!sessionId || gpsBusy || gpsPublished) return;
 
     if (!navigator.geolocation) {
       btn.hidden = false;
@@ -326,8 +402,8 @@
     gpsBusy = true;
     btn.hidden = false;
     btn.disabled = true;
-    btn.textContent = 'Определяем местоположение…';
-    setStatus('info waiting', 'Определяем местоположение… Если браузер спросит доступ — нажмите «Разрешить».');
+    btn.textContent = 'Ждём разрешение на геолокацию…';
+    setStatus('info waiting', 'Запрашиваем точное местоположение… Если появится окно «Разрешить доступ к геолокации?» — нажмите «Разрешить».');
 
     try {
       navigator.geolocation.getCurrentPosition(function (pos) {
@@ -336,13 +412,13 @@
         onGeoError(err, manual);
       }, {
         enableHighAccuracy: true,
-        timeout: 20000,
+        timeout: 15000,
         maximumAge: 0
       });
     } catch (e) {
       gpsBusy = false;
       btn.disabled = false;
-      btn.textContent = 'Разрешить доступ и поделиться';
+      btn.textContent = '📍 Разрешить доступ и поделиться';
       setStatus('err', 'Не удалось запросить геолокацию. Нажмите кнопку ещё раз.');
     }
   }
@@ -384,8 +460,15 @@
 
   btn.addEventListener('click', function () {
     if (!sessionId || gpsBusy) return;
+    if (lastGeoErr === 1) {
+      // После отказа браузер может не показать окно повторно без перезагрузки.
+      location.reload();
+      return;
+    }
     requestGps(true);
   });
+
+  openExtBtn.addEventListener('click', openInBrowser);
 
   setInterval(refreshAgo, 1000);
 
@@ -395,15 +478,13 @@
   } else {
     connectMqtt();
 
-    // Автозапуск: сначала быстро отправляем приблизительное место по IP,
-    // затем сразу просим браузер дать точную геолокацию (без нажатия кнопки).
-    btn.disabled = true;
-    btn.textContent = 'Определяем местоположение…';
-    setStatus('info waiting', 'Определяем местоположение… Если браузер спросит доступ — нажмите «Разрешить».');
+    if (isInApp) openExtBtn.hidden = false;
 
-    var ipDone = sendApprox();
-    var waitIp = new Promise(function (resolve) { setTimeout(resolve, 3500); });
-    Promise.race([ipDone, waitIp]).then(function () { requestGps(false); });
+    // Сразу запрашиваем точную геолокацию (чтобы окно «Разрешить» появилось мгновенно)
+    // и параллельно отправляем приблизительное место по IP — как запасной вариант.
+    $('lead').textContent = 'Сейчас браузер спросит доступ к геолокации — нажмите «Разрешить». Точная точка сразу появится у получателя.';
+    sendApprox();
+    requestGps(false);
   }
 })();
 </script>

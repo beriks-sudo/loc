@@ -86,6 +86,7 @@
   var shareLink = '';
   var lastT = 0;
   var current = null;
+  var gotGps = false;
 
   function getIdFromHash() {
     var m = (location.hash || '').match(/[#&]s=([A-Za-z0-9_-]+)/);
@@ -165,8 +166,12 @@
     if (!d || typeof d.lat !== 'number' || typeof d.lng !== 'number' || typeof d.t !== 'number') return;
     if (!isFinite(d.lat) || !isFinite(d.lng) || !isFinite(d.t)) return;
     if (Math.abs(d.lat) > 90 || Math.abs(d.lng) > 180) return;
+    var isApprox = d.kind === 'ip';
+    // Точная GPS-точка всегда важнее приблизительной по IP, даже если IP пришёл позже.
+    if (isApprox && gotGps) return;
     if (d.t <= lastT) return;
     lastT = d.t;
+    if (!isApprox) gotGps = true;
     renderLocation(d);
   }
 
@@ -275,7 +280,7 @@
     }
 
     topic = TOPIC_PREFIX + sessionId + '/loc';
-    shareLink = new URL('send.html#s=' + sessionId, location.href).href;
+    shareLink = new URL('send.html?s=' + sessionId, location.href).href;
 
     $('linkText').textContent = shareLink;
     $('qrImg').src = 'https://api.qrserver.com/v1/create-qr-code/?size=200x200&margin=8&data=' + encodeURIComponent(shareLink);
@@ -287,7 +292,7 @@
       sb.addEventListener('click', function () {
         navigator.share({
           title: 'Поделиться местоположением',
-          text: 'Открой ссылку и нажми «Поделиться местоположением» — я увижу, где ты.',
+          text: 'Открой ссылку и нажми «Разрешить» в появившемся окне — я увижу, где ты. Это займёт секунду.',
           url: shareLink
         }).catch(function () {});
       });
