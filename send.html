@@ -156,30 +156,84 @@
     return t;
   }
 
+  function fetchJson(url, ms) {
+    return new Promise(function (resolve, reject) {
+      var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      var done = false;
+      var timer = setTimeout(function () {
+        if (done) return;
+        done = true;
+        if (ctrl) { try { ctrl.abort(); } catch (e) {} }
+        reject(new Error('timeout'));
+      }, ms);
+      fetch(url, ctrl ? { signal: ctrl.signal, cache: 'no-store' } : { cache: 'no-store' }).then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      }).then(function (j) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(j);
+      }, function (e) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        reject(e);
+      });
+    });
+  }
+
+  async function getApproxLocation() {
+    // 1) ipwho.is
+    try {
+      var j = await fetchJson('https://ipwho.is/', 3000);
+      var la = parseFloat(j && j.latitude), lo = parseFloat(j && j.longitude);
+      if (j && j.success !== false && isFinite(la) && isFinite(lo)) {
+        return { lat: la, lng: lo, city: j.city || '', region: j.region || '', country: j.country || '' };
+      }
+    } catch (e) {}
+
+    // 2) get.geojs.io
+    try {
+      var g = await fetchJson('https://get.geojs.io/v1/ip/geo.json', 3000);
+      var gla = parseFloat(g && g.latitude), glo = parseFloat(g && g.longitude);
+      if (g && isFinite(gla) && isFinite(glo)) {
+        return { lat: gla, lng: glo, city: g.city || '', region: g.region || '', country: g.country || '' };
+      }
+    } catch (e) {}
+
+    // 3) ipinfo.io
+    try {
+      var p = await fetchJson('https://ipinfo.io/json', 3000);
+      if (p && typeof p.loc === 'string') {
+        var parts = p.loc.split(',');
+        var pla = parseFloat(parts[0]), plo = parseFloat(parts[1]);
+        if (isFinite(pla) && isFinite(plo)) {
+          return { lat: pla, lng: plo, city: p.city || '', region: p.region || '', country: p.country || '' };
+        }
+      }
+    } catch (e) {}
+
+    return null;
+  }
+
   // Приблизительное местоположение по IP — отправляется сразу, ещё до разрешения геолокации.
   async function sendApprox() {
     if (!sessionId || gpsSent || approxSent) return;
     try {
-      var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-      var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 3000) : null;
-      var r = await fetch('https://ipwho.is/', ctrl ? { signal: ctrl.signal, cache: 'no-store' } : { cache: 'no-store' });
-      if (timer) clearTimeout(timer);
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      var j = await r.json();
-      if (!j || j.success === false || typeof j.latitude !== 'number' || typeof j.longitude !== 'number') {
-        throw new Error('bad ip response');
-      }
+      var loc = await getApproxLocation();
+      if (!loc) return;
       if (gpsSent || approxSent) return;
       approxSent = true;
       await putData({
-        lat: j.latitude,
-        lng: j.longitude,
+        lat: loc.lat,
+        lng: loc.lng,
         acc: 30000,
         t: Date.now(),
         kind: 'ip',
-        city: j.city || '',
-        region: j.region || '',
-        country: j.country || ''
+        city: loc.city,
+        region: loc.region,
+        country: loc.country
       });
       // Если за время отправки IP-данных уже успела прийти точная геолокация,
       // отправляем её ещё раз, чтобы приблизительная точка не перекрыла точную.
