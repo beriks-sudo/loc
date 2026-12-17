@@ -13,13 +13,9 @@
 <main class="card">
   <div class="badge" aria-hidden="true">📍</div>
   <h1>Узнать, где человек</h1>
-  <p class="sub" id="lead">Создаём вашу личную ссылку…</p>
+  <p class="sub" id="lead">Отправьте ссылку человеку — и увидите его точное местоположение на карте, когда он разрешит доступ.</p>
 
-  <div id="createError" class="status err" hidden>
-    Не удалось создать ссылку. Проверьте интернет и обновите страницу.
-  </div>
-
-  <section id="host" hidden>
+  <section id="host">
     <div class="linkbox" id="linkText" aria-label="Ссылка для отправки"></div>
     <div class="btn-row">
       <button class="btn btn-primary" id="copyBtn" type="button">Скопировать ссылку</button>
@@ -31,13 +27,8 @@
       <div class="qr-cap">или покажите QR-код</div>
     </div>
 
-    <div id="wait" class="status info waiting">
-      Ожидаем местоположение. Отправьте ссылку человеку — когда он откроет её и разрешит доступ, точка появится здесь.
-    </div>
-    <div id="netWarn" class="status warn" hidden>Плохая связь: не получается обновить данные. Пробуем ещё раз…</div>
-    <div id="notFound" class="status err" hidden>
-      Сессия не найдена. <button type="button" class="inline-btn" id="newBtn">Создать новую ссылку</button>
-    </div>
+    <div id="wait" class="status info waiting">Подключаемся к серверу…</div>
+    <div id="netWarn" class="status warn" hidden>Нет связи с сервером. Переподключаемся…</div>
 
     <div id="placeholder" class="map-wrap">
       <div class="map-placeholder">
@@ -69,7 +60,10 @@
     </div>
 
     <p class="fine">
-      Ссылка анонимна: имя и номер не нужны. Человек увидит запрос «Разрешить доступ к геолокации?» — без его согласия точные координаты недоступны.
+      Ссылка анонимна: имя и номер не нужны. Если человек разрешит геолокацию — точка будет точной (до нескольких метров). Если запретит — автоматически придёт приблизительное место по IP (город).
+    </p>
+    <p class="fine">
+      <button type="button" class="inline-btn" id="newBtn">Создать новую ссылку</button>
     </p>
   </section>
 
@@ -78,24 +72,36 @@
   </noscript>
 </main>
 
+<script src="mqtt.min.js"></script>
 <script>
 (function () {
   'use strict';
 
-  var API = 'https://api.restful-api.dev/objects';
+  var MQTT_URL = 'wss://broker.emqx.io:8084/mqtt';
+  var TOPIC_PREFIX = 'locshare/v1/';
   var $ = function (id) { return document.getElementById(id); };
 
   var sessionId = null;
+  var topic = '';
   var shareLink = '';
-  var pollTimer = null;
-  var pollFails = 0;
   var lastT = 0;
   var current = null;
-  var sessionMissing = false;
 
   function getIdFromHash() {
     var m = (location.hash || '').match(/[#&]s=([A-Za-z0-9_-]+)/);
     return m ? m[1] : null;
+  }
+
+  function randomId() {
+    try {
+      var a = new Uint8Array(12);
+      crypto.getRandomValues(a);
+      return Array.prototype.map.call(a, function (b) {
+        return ('0' + b.toString(16)).slice(-2);
+      }).join('');
+    } catch (e) {
+      return 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    }
   }
 
   function formatAgo(t) {
@@ -111,21 +117,8 @@
     $('fresh').textContent = formatAgo(current.t);
   }
 
-  async function createSession() {
-    var r = await fetch(API, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      cache: 'no-store',
-      body: JSON.stringify({ name: 'locshare', data: { created: Date.now() } })
-    });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    var j = await r.json();
-    if (!j || !j.id) throw new Error('bad response');
-    return j.id;
-  }
-
   function buildMapSrc(lat, lng, acc, approx) {
-    var a = (typeof acc === 'number' && acc > 0) ? acc : 60;
+    var a = (typeof acc === 'number' && isFinite(acc) && acc > 0) ? acc : 60;
     var minHalf = approx ? 0.15 : 0.0012;
     var maxHalf = approx ? 1.2 : 0.08;
     var dLat = Math.max(minHalf, Math.min(maxHalf, (a / 111000) * 2.2));
@@ -142,8 +135,6 @@
     var lng = d.lng;
     var acc = (typeof d.acc === 'number' && isFinite(d.acc)) ? d.acc : null;
     var approx = d.kind === 'ip';
-
-    if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return;
 
     current = { lat: lat, lng: lng, acc: acc, t: d.t };
 
@@ -170,56 +161,64 @@
     $('result').hidden = false;
   }
 
-  function handleObject(j) {
-    var d = j && j.data;
+  function handleData(d) {
     if (!d || typeof d.lat !== 'number' || typeof d.lng !== 'number' || typeof d.t !== 'number') return;
     if (!isFinite(d.lat) || !isFinite(d.lng) || !isFinite(d.t)) return;
+    if (Math.abs(d.lat) > 90 || Math.abs(d.lng) > 180) return;
     if (d.t <= lastT) return;
     lastT = d.t;
     renderLocation(d);
   }
 
-  function schedule(ms) {
-    clearTimeout(pollTimer);
-    pollTimer = setTimeout(poll, ms);
-  }
-
-  async function poll() {
-    if (document.hidden) {
-      schedule(1200);
+  function connectMqtt() {
+    if (typeof mqtt === 'undefined') {
+      $('netWarn').textContent = 'Не удалось загрузить модуль связи. Обновите страницу.';
+      $('netWarn').hidden = false;
       return;
     }
 
-    var ok = false;
+    var client;
     try {
-      var r = await fetch(API + '/' + encodeURIComponent(sessionId) + '?t=' + Date.now(), { cache: 'no-store' });
-      if (r.status === 404) {
-        sessionMissing = true;
-        $('notFound').hidden = false;
-        $('wait').hidden = true;
-        $('netWarn').hidden = true;
-        schedule(12000);
-        return;
-      }
-      if (r.ok) {
-        var j = await r.json();
-        ok = true;
-        if (sessionMissing) {
-          sessionMissing = false;
-          $('notFound').hidden = true;
-        }
-        handleObject(j);
-      }
-    } catch (e) {}
-
-    if (ok) {
-      pollFails = 0;
-      $('netWarn').hidden = true;
-    } else {
-      pollFails++;
-      if (pollFails >= 2) $('netWarn').hidden = false;
+      client = mqtt.connect(MQTT_URL, {
+        clientId: 'locv_' + randomId().slice(0, 16),
+        clean: true,
+        keepalive: 30,
+        reconnectPeriod: 2500,
+        connectTimeout: 8000
+      });
+    } catch (e) {
+      $('netWarn').textContent = 'Не удалось подключиться к серверу. Обновите страницу.';
+      $('netWarn').hidden = false;
+      return;
     }
-    schedule(3000);
+
+    client.on('connect', function () {
+      client.subscribe(topic, { qos: 0 }, function () {});
+      $('netWarn').hidden = true;
+      if (!current) {
+        $('wait').textContent = 'Ожидаем местоположение. Отправьте ссылку человеку — когда он откроет её и разрешит доступ, точка появится здесь.';
+      }
+    });
+
+    client.on('message', function (t, payload) {
+      if (t !== topic) return;
+      try {
+        var d = JSON.parse(payload.toString());
+        handleData(d);
+      } catch (e) {}
+    });
+
+    function onDown() {
+      if (!current) {
+        $('wait').textContent = 'Нет связи с сервером. Переподключаемся…';
+      } else {
+        $('netWarn').hidden = false;
+      }
+    }
+
+    client.on('close', onDown);
+    client.on('offline', onDown);
+    client.on('error', function () {});
   }
 
   function selectLinkText() {
@@ -268,20 +267,14 @@
     }
   }
 
-  async function init() {
+  function init() {
     sessionId = getIdFromHash();
-
     if (!sessionId) {
-      try {
-        sessionId = await createSession();
-        history.replaceState(null, '', location.pathname + location.search + '#s=' + sessionId);
-      } catch (e) {
-        $('lead').textContent = 'Не получилось подготовить ссылку.';
-        $('createError').hidden = false;
-        return;
-      }
+      sessionId = randomId();
+      history.replaceState(null, '', location.pathname + location.search + '#s=' + sessionId);
     }
 
+    topic = TOPIC_PREFIX + sessionId + '/loc';
     shareLink = new URL('send.html#s=' + sessionId, location.href).href;
 
     $('linkText').textContent = shareLink;
@@ -304,15 +297,8 @@
       location.href = location.pathname;
     });
 
-    $('lead').textContent = 'Отправьте ссылку человеку — и увидите его точное местоположение на карте, когда он разрешит доступ.';
-    $('host').hidden = false;
-
     setInterval(refreshAgo, 1000);
-    document.addEventListener('visibilitychange', function () {
-      if (!document.hidden) { clearTimeout(pollTimer); poll(); }
-    });
-
-    poll();
+    connectMqtt();
   }
 
   init();

@@ -60,28 +60,46 @@
   </noscript>
 </main>
 
+<script src="mqtt.min.js"></script>
 <script>
 (function () {
   'use strict';
 
-  var API = 'https://api.restful-api.dev/objects';
+  var MQTT_URL = 'wss://broker.emqx.io:8084/mqtt';
+  var TOPIC_PREFIX = 'locshare/v1/';
   var $ = function (id) { return document.getElementById(id); };
 
   var m = (location.hash || '').match(/[#&]s=([A-Za-z0-9_-]+)/);
   var sessionId = m ? m[1] : null;
+  var topic = sessionId ? (TOPIC_PREFIX + sessionId + '/loc') : '';
 
   var btn = $('shareBtn');
   var statusEl = $('status');
   var doneEl = $('done');
 
   var gpsBusy = false;
-  var gpsSent = false;
-  var approxSent = false;
-  var lastGpsPayload = null;
+  var gpsPublished = false;
+  var approxPublished = false;
   var watchId = null;
   var lastSent = 0;
   var lastFix = null;
   var current = null;
+
+  var mqttClient = null;
+  var connected = false;
+  var pending = null;
+
+  function randomId() {
+    try {
+      var a = new Uint8Array(12);
+      crypto.getRandomValues(a);
+      return Array.prototype.map.call(a, function (b) {
+        return ('0' + b.toString(16)).slice(-2);
+      }).join('');
+    } catch (e) {
+      return 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    }
+  }
 
   function setStatus(kind, text) {
     statusEl.className = 'status ' + kind;
@@ -126,30 +144,53 @@
     refreshAgo();
   }
 
-  async function putData(data) {
-    var r = await fetch(API + '/' + encodeURIComponent(sessionId), {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      cache: 'no-store',
-      body: JSON.stringify({ name: 'locshare', data: data })
-    });
-
-    if (!r.ok) {
-      var err = new Error('HTTP ' + r.status);
-      err.status = r.status;
-      throw err;
+  function flushPending() {
+    if (!connected || !mqttClient || !pending) return;
+    var data = pending;
+    pending = null;
+    try {
+      mqttClient.publish(topic, JSON.stringify(data), { qos: 0, retain: true });
+    } catch (e) {
+      pending = data;
     }
   }
 
-  async function sendPosition(pos) {
+  function publishLocation(data) {
+    pending = data;
+    flushPending();
+  }
+
+  function connectMqtt() {
+    if (typeof mqtt === 'undefined') return;
+    try {
+      mqttClient = mqtt.connect(MQTT_URL, {
+        clientId: 'locs_' + randomId().slice(0, 16),
+        clean: true,
+        keepalive: 30,
+        reconnectPeriod: 2500,
+        connectTimeout: 8000
+      });
+    } catch (e) {
+      mqttClient = null;
+      return;
+    }
+
+    mqttClient.on('connect', function () {
+      connected = true;
+      flushPending();
+    });
+    mqttClient.on('close', function () { connected = false; });
+    mqttClient.on('offline', function () { connected = false; });
+    mqttClient.on('error', function () {});
+  }
+
+  function sendPosition(pos) {
     var lat = pos.coords.latitude;
     var lng = pos.coords.longitude;
     var acc = pos.coords.accuracy;
     var t = Date.now();
-    var payload = { lat: lat, lng: lng, acc: acc, t: t, kind: 'gps' };
 
-    await putData(payload);
-    lastGpsPayload = payload;
+    publishLocation({ lat: lat, lng: lng, acc: acc, t: t, kind: 'gps' });
 
     lastSent = Date.now();
     lastFix = { lat: lat, lng: lng };
@@ -219,13 +260,12 @@
 
   // Приблизительное местоположение по IP — отправляется сразу, ещё до разрешения геолокации.
   async function sendApprox() {
-    if (!sessionId || gpsSent || approxSent) return;
+    if (!sessionId || gpsPublished || approxPublished) return;
     try {
       var loc = await getApproxLocation();
-      if (!loc) return;
-      if (gpsSent || approxSent) return;
-      approxSent = true;
-      await putData({
+      if (!loc || gpsPublished || approxPublished) return;
+      approxPublished = true;
+      publishLocation({
         lat: loc.lat,
         lng: loc.lng,
         acc: 30000,
@@ -235,39 +275,19 @@
         region: loc.region,
         country: loc.country
       });
-      // Если за время отправки IP-данных уже успела прийти точная геолокация,
-      // отправляем её ещё раз, чтобы приблизительная точка не перекрыла точную.
-      if (gpsSent && lastGpsPayload) {
-        try {
-          await putData(Object.assign({}, lastGpsPayload, { t: Date.now() }));
-        } catch (e) {}
-      }
-    } catch (e) {
-      // не страшно: получатель просто увидит точку, когда геолокация сработает
-    }
-  }
-
-  function sendErrorMessage(e) {
-    if (e && e.status === 404) return 'Ссылка устарела. Попросите прислать новую.';
-    return 'Не удалось отправить местоположение. Проверьте интернет и попробуйте ещё раз.';
+    } catch (e) {}
   }
 
   function onFirst(pos) {
-    sendPosition(pos).then(function (t) {
-      gpsSent = true;
-      gpsBusy = false;
-      btn.hidden = true;
-      hideStatus();
-      updateView(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, t);
-      $('lead').textContent = 'Готово — ваша точка уже на карте у получателя.';
-      doneEl.hidden = false;
-      startWatch();
-    }).catch(function (e) {
-      gpsBusy = false;
-      btn.disabled = false;
-      btn.textContent = 'Попробовать снова';
-      setStatus('err', sendErrorMessage(e));
-    });
+    var t = sendPosition(pos);
+    gpsPublished = true;
+    gpsBusy = false;
+    btn.hidden = true;
+    hideStatus();
+    updateView(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, t);
+    $('lead').textContent = 'Готово — ваша точка уже на карте у получателя.';
+    doneEl.hidden = false;
+    startWatch();
   }
 
   function onGeoError(err, manual) {
@@ -282,7 +302,7 @@
       } else {
         msg = 'Точное местоположение не передано. Нажмите кнопку и выберите «Разрешить» — или разрешите геолокацию в настройках браузера.';
       }
-      if (approxSent) msg += ' Пока получатель видит приблизительное место (по IP).';
+      if (approxPublished) msg += ' Пока получатель видит приблизительное место (по IP).';
     } else if (err && err.code === 2) {
       msg = 'Местоположение недоступно. Включите геолокацию (GPS) в настройках телефона и попробуйте снова.';
     } else if (err && err.code === 3) {
@@ -347,14 +367,8 @@
     if (now - lastSent < 8000 && moved < 15) return;
     if (now - lastSent < 2500) return;
 
-    gpsBusy = true;
-    sendPosition(pos).then(function (t) {
-      updateView(c.latitude, c.longitude, c.accuracy, t);
-    }).catch(function () {
-      // следующее обновление от GPS попробует отправить ещё раз
-    }).then(function () {
-      gpsBusy = false;
-    });
+    var t = sendPosition(pos);
+    updateView(c.latitude, c.longitude, c.accuracy, t);
   }
 
   function startWatch() {
@@ -379,6 +393,8 @@
     $('badLink').hidden = false;
     btn.disabled = true;
   } else {
+    connectMqtt();
+
     // Автозапуск: сначала быстро отправляем приблизительное место по IP,
     // затем сразу просим браузер дать точную геолокацию (без нажатия кнопки).
     btn.disabled = true;
